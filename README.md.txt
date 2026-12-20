@@ -1,0 +1,1 @@
+Demonstrates FreeRTOS multitasking using ESP32, with multiple tasks executing independently through LED blinking and Serial Monitor messages at different time intervals.

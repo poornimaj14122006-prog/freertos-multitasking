@@ -1,0 +1,223 @@
+/*
+ * ============================================================================
+ *  FreeRTOS Concurrent Multitasking Demo (ESP32)
+ * ============================================================================
+ *  Demonstrates how FreeRTOS schedules multiple independent tasks concurrently
+ *  on a dual-core ESP32. Each task runs at its own fixed interval and reports
+ *  its activity via both a physical LED and timestamped Serial Monitor logs.
+ *
+ *  Hardware Wiring (ESP32 DevKit C V4):
+ *    - GPIO 25 -> 220 ohm resistor -> Red LED   -> GND  (500 ms interval)
+ *    - GPIO 26 -> 220 ohm resistor -> Green LED -> GND  (1000 ms interval)
+ *    - GPIO 27 -> 220 ohm resistor -> Blue LED  -> GND  (2000 ms interval)
+ *
+ *  Tasks Created:
+ *    1. TaskLED_Red       | Period:  500 ms | Priority: 1 | Core: 0
+ *    2. TaskLED_Green     | Period: 1000 ms | Priority: 1 | Core: 1
+ *    3. TaskLED_Blue      | Period: 2000 ms | Priority: 2 | Core: 1
+ *    4. TaskSysMonitor    | Period: 3000 ms | Priority: 1 | Core: 0
+ *
+ *  Key FreeRTOS Concepts Illustrated:
+ *    - xTaskCreatePinnedToCore() : Creating concurrent tasks pinned to cores
+ *    - vTaskDelayUntil()         : Drift-free periodic scheduling
+ *    - vTaskDelay()              : Relative delay for non-critical reporting
+ *    - SemaphoreHandle_t Mutex   : Thread-safe access to shared Serial output
+ *    - Task Priorities           : Blue (Prio 2) preempts Green (Prio 1) on
+ *                                  Core 1 whenever their 2000 ms ticks align
+ *    - Stack High-Water Mark     : Monitoring unused task stack space
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+
+// ------------------------- Pin Definitions ----------------------------------
+constexpr uint8_t LED_RED_PIN   = 25;
+constexpr uint8_t LED_GREEN_PIN = 26;
+constexpr uint8_t LED_BLUE_PIN  = 27;
+
+// ------------------------- Task Intervals (ms) ------------------------------
+constexpr uint32_t RED_PERIOD_MS     = 500;
+constexpr uint32_t GREEN_PERIOD_MS   = 1000;
+constexpr uint32_t BLUE_PERIOD_MS    = 2000;
+constexpr uint32_t MONITOR_PERIOD_MS = 3000;
+
+// ------------------------- Task Configuration -------------------------------
+constexpr uint32_t TASK_STACK_BYTES = 4096;
+
+struct LedTaskConfig {
+  const char* name;
+  uint8_t     pin;
+  const char* color;
+  uint32_t    periodMs;
+  UBaseType_t priority;
+  volatile uint32_t* toggleCount;
+};
+
+// ------------------------- Shared State & Sync ------------------------------
+SemaphoreHandle_t serialMutex = nullptr;
+
+TaskHandle_t hTaskRed     = nullptr;
+TaskHandle_t hTaskGreen   = nullptr;
+TaskHandle_t hTaskBlue    = nullptr;
+TaskHandle_t hTaskMonitor = nullptr;
+
+volatile uint32_t redToggles   = 0;
+volatile uint32_t greenToggles = 0;
+volatile uint32_t blueToggles  = 0;
+
+LedTaskConfig redCfg   = { "TaskLED_Red",   LED_RED_PIN,   "RED",   RED_PERIOD_MS,   1, &redToggles   };
+LedTaskConfig greenCfg = { "TaskLED_Green", LED_GREEN_PIN, "GREEN", GREEN_PERIOD_MS, 1, &greenToggles };
+LedTaskConfig blueCfg  = { "TaskLED_Blue",  LED_BLUE_PIN,  "BLUE",  BLUE_PERIOD_MS,  2, &blueToggles  };
+
+// ------------------------- Thread-Safe Serial Helper ------------------------
+static void logSerial(const char* taskName, UBaseType_t prio, const char* message) {
+  if (serialMutex == nullptr) {
+    return;
+  }
+
+  // Acquire the mutex so two tasks running on different cores never garble lines
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+    uint32_t nowMs = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    int coreId = xPortGetCoreID();
+
+    char line[160];
+    snprintf(
+      line,
+      sizeof(line),
+      "[t=%06lums][Core %d][Prio %u] %-14s | %s",
+      (unsigned long)nowMs,
+      coreId,
+      (unsigned)prio,
+      taskName,
+      message
+    );
+    Serial.println(line);
+
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+// ------------------------- Periodic LED Task --------------------------------
+// One reusable task function instantiated three times with different configs.
+void ledTask(void* pvParameters) {
+  LedTaskConfig* cfg = static_cast<LedTaskConfig*>(pvParameters);
+  bool ledState = false;
+  TickType_t lastWakeTime = xTaskGetTickCount();
+  const TickType_t periodTicks = pdMS_TO_TICKS(cfg->periodMs);
+
+  char msg[96];
+  snprintf(msg, sizeof(msg), "Started on GPIO %u (interval=%lu ms)",
+           cfg->pin, (unsigned long)cfg->periodMs);
+  logSerial(cfg->name, cfg->priority, msg);
+
+  for (;;) {
+    // Sleep precisely until the next scheduled period (drift-free)
+    vTaskDelayUntil(&lastWakeTime, periodTicks);
+
+    ledState = !ledState;
+    digitalWrite(cfg->pin, ledState ? HIGH : LOW);
+    (*cfg->toggleCount)++;
+
+    snprintf(
+      msg,
+      sizeof(msg),
+      "%s LED -> %-3s (toggle #%lu)",
+      cfg->color,
+      ledState ? "ON" : "OFF",
+      (unsigned long)(*cfg->toggleCount)
+    );
+    logSerial(cfg->name, cfg->priority, msg);
+  }
+}
+
+// ------------------------- System Monitor Task ------------------------------
+// Reports concurrency statistics, free heap, and stack high-water marks.
+void systemMonitorTask(void* pvParameters) {
+  (void)pvParameters;
+  logSerial("TaskSysMonitor", 1, "Started (interval=3000 ms)");
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(MONITOR_PERIOD_MS));
+
+    UBaseType_t redFree   = hTaskRed     ? uxTaskGetStackHighWaterMark(hTaskRed)     : 0;
+    UBaseType_t greenFree = hTaskGreen   ? uxTaskGetStackHighWaterMark(hTaskGreen)   : 0;
+    UBaseType_t blueFree  = hTaskBlue    ? uxTaskGetStackHighWaterMark(hTaskBlue)    : 0;
+    UBaseType_t monFree   = uxTaskGetStackHighWaterMark(nullptr);
+
+    char msg[128];
+    snprintf(
+      msg,
+      sizeof(msg),
+      "Toggles R=%lu G=%lu B=%lu | FreeHeap=%luB | StackFree(B) R=%u G=%u B=%u M=%u",
+      (unsigned long)redToggles,
+      (unsigned long)greenToggles,
+      (unsigned long)blueToggles,
+      (unsigned long)ESP.getFreeHeap(),
+      (unsigned)redFree,
+      (unsigned)greenFree,
+      (unsigned)blueFree,
+      (unsigned)monFree
+    );
+    logSerial("TaskSysMonitor", 1, msg);
+  }
+}
+
+// ------------------------- Arduino Entry Points -----------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(500);  // Allow Wokwi / USB Serial Monitor to attach cleanly
+
+  Serial.println();
+  Serial.println("====================================================================");
+  Serial.println("   ESP32 FreeRTOS Multitasking Demo (LEDs + Serial Concurrency)     ");
+  Serial.println("====================================================================");
+  Serial.println("  Task            Pin       Interval   Priority   Core");
+  Serial.println("  ------------------------------------------------------------------");
+  Serial.println("  TaskLED_Red     GPIO 25    500 ms       1       Core 0");
+  Serial.println("  TaskLED_Green   GPIO 26   1000 ms       1       Core 1");
+  Serial.println("  TaskLED_Blue    GPIO 27   2000 ms       2       Core 1 (higher)");
+  Serial.println("  TaskSysMonitor  Serial    3000 ms       1       Core 0");
+  Serial.println("====================================================================");
+  Serial.println();
+
+  // Initialize LED pins to LOW
+  pinMode(LED_RED_PIN, OUTPUT);
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  pinMode(LED_BLUE_PIN, OUTPUT);
+  digitalWrite(LED_RED_PIN, LOW);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_BLUE_PIN, LOW);
+
+  // Create mutex to protect Serial output across both cores
+  serialMutex = xSemaphoreCreateMutex();
+  if (serialMutex == nullptr) {
+    Serial.println("[ERROR] Failed to create Serial mutex! Halting.");
+    for (;;) {
+      delay(1000);
+    }
+  }
+
+  // Spawn concurrent FreeRTOS tasks pinned across Core 0 and Core 1
+  BaseType_t okRed = xTaskCreatePinnedToCore(
+    ledTask, "TaskLED_Red", TASK_STACK_BYTES, &redCfg, redCfg.priority, &hTaskRed, 0
+  );
+  BaseType_t okGreen = xTaskCreatePinnedToCore(
+    ledTask, "TaskLED_Green", TASK_STACK_BYTES, &greenCfg, greenCfg.priority, &hTaskGreen, 1
+  );
+  BaseType_t okBlue = xTaskCreatePinnedToCore(
+    ledTask, "TaskLED_Blue", TASK_STACK_BYTES, &blueCfg, blueCfg.priority, &hTaskBlue, 1
+  );
+  BaseType_t okMon = xTaskCreatePinnedToCore(
+    systemMonitorTask, "TaskSysMonitor", TASK_STACK_BYTES, nullptr, 1, &hTaskMonitor, 0
+  );
+
+  if (okRed != pdPASS || okGreen != pdPASS || okBlue != pdPASS || okMon != pdPASS) {
+    Serial.println("[ERROR] One or more FreeRTOS tasks failed to create!");
+  }
+}
+
+void loop() {
+  // All work is handled by the FreeRTOS tasks above.
+  // Delete the default Arduino loop task to reclaim its stack memory.
+  vTaskDelete(nullptr);
+}

@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "author": "FreeRTOS Student Lab",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led1",
+      "top": 36,
+      "left": -220,
+      "attrs": { "color": "red", "label": "Task1 (500ms)" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": 78,
+      "left": -125,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led2",
+      "top": 116,
+      "left": -220,
+      "attrs": { "color": "green", "label": "Task2 (1000ms)" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r2",
+      "top": 158,
+      "left": -125,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led3",
+      "top": 196,
+      "left": -220,
+      "attrs": { "color": "blue", "label": "Task3 (2000ms)" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r3",
+      "top": 238,
+      "left": -125,
+      "attrs": { "value": "220" }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:25", "r1:2", "red", [ "h-38", "v-16" ] ],
+    [ "r1:1", "led1:A", "red", [ "h-54" ] ],
+    [ "led1:C", "esp:GND.1", "black", [ "v176", "h170", "v-112" ] ],
+    [ "esp:26", "r2:2", "green", [ "h-28", "v46" ] ],
+    [ "r2:1", "led2:A", "green", [ "h-54" ] ],
+    [ "led2:C", "esp:GND.1", "black", [ "v96", "h170", "v-112" ] ],
+    [ "esp:27", "r3:2", "blue", [ "h-18", "v108" ] ],
+    [ "r3:1", "led3:A", "blue", [ "h-54" ] ],
+    [ "led3:C", "esp:GND.1", "black", [ "v16", "h170", "v-112" ] ]
+  ],
+  "dependencies": {}
+}
